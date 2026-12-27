@@ -38,6 +38,9 @@
     padding: 12px 18px; min-width: 150px; min-height: 48px; margin: 6px; cursor: pointer;
   }
   .btn:active { background: rgba(60,110,95,.9); }
+  .shoplist { max-height: 62vh; overflow-y: auto; width: min(560px, 94vw); text-align: left; }
+  .shoplist h3 { margin: 10px 0 4px; }
+  .shoplist .row { justify-content: space-between; }
   .swatch {
     width: 40px; height: 40px; border-radius: 50%; margin: 4px;
     border: 2px solid rgba(255,255,255,.5); cursor: pointer; padding: 0;
@@ -140,6 +143,8 @@
     </select>
   </div>
   <button class="btn" id="mSound">Ambient sound: on</button>
+  <button class="btn" id="mLook">Appearance</button>
+  <button class="btn" id="mAch">Achievements</button>
   <button class="btn" id="mSave">Save progress</button>
   <button class="btn" id="mReset">New game</button>
   <p class="note">Graphics changes reload the game. Progress is saved in this browser.</p>
@@ -172,6 +177,19 @@
   <p class="note">Car type and paint are saved. Parts and tuning are not built yet.</p>
 </div>
 
+<div id="shop" class="panel hidden" data-ui>
+  <h2>Shops</h2>
+  <p class="note" id="shopMoney"></p>
+  <div id="shopList" class="shoplist"></div>
+</div>
+
+<div id="look" class="panel hidden" data-ui>
+  <h2>Appearance</h2>
+  <p class="note">Your look is saved. Changes apply straight away.</p>
+  <div id="lookList" class="shoplist"></div>
+  <button class="btn" id="lookClose">Done</button>
+</div>
+
 <div id="rotate" class="panel" data-ui><p>Rotate your phone to landscape to play.</p></div>
 
 <div class="hud" id="hud">
@@ -181,7 +199,9 @@
   </div>
   <div class="objective" id="objective"></div>
   <div class="hud-tr">
+    <div id="money">$0 · Lv 1</div>
     <div id="shards">Shards 0/0</div>
+    <div id="weather">Clear</div>
     <div id="clock">09:00</div>
   </div>
   <canvas id="minimap" class="minimap" width="300" height="300"></canvas>

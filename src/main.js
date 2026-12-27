@@ -8,7 +8,7 @@ import { Reflector } from 'three/examples/jsm/objects/Reflector.js';
 import { CLEARCOAT } from './vehicle.js';
 import { buildVegetation } from './vegetation.js';
 import { createEnvironment } from './environment.js';
-import { createCharacter, DEFAULT_APPEARANCE } from './character.js';
+import { createCharacter, CharacterAnimator, DEFAULT_APPEARANCE } from './character.js';
 import { Player } from './player.js';
 import { ThirdPersonCamera } from './camera.js';
 import { Input } from './input.js';
@@ -20,6 +20,11 @@ import { Vehicle, VEHICLE_TYPES, PAINTS } from './vehicle.js';
 import { MISSIONS, FREE_ROAM } from './missions.js';
 import { Minimap } from './minimap.js';
 import { rng } from './noise.js';
+import { Economy, SHOPS, ITEMS } from './economy.js';
+import { ACHIEVEMENTS, checkAchievements } from './achievements.js';
+import { Weather } from './weather.js';
+import { NpcSystem, QuestLog, NPC_LINE } from './npc.js';
+import { OPTIONS, sanitizeLook, cycle } from './customize.js';
 
 const $ = (id) => document.getElementById(id);
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -95,14 +100,25 @@ function setOwned(type, colour, damage, pos) {
 
 // ---------- Player and save ----------
 const save = readSave();
+let look = sanitizeLook(save?.look);
 const collected = new Set(save?.collected || []);
-const player = new Player(scene, createCharacter(DEFAULT_APPEARANCE), statics, plat);
+const player = new Player(scene, createCharacter({ ...DEFAULT_APPEARANCE, ...look }), statics, plat);
 player.vehicles = vehicles;
 let hour = save?.hour ?? 9;
 const tpc = new ThirdPersonCamera(camera);
 tpc.yaw = save?.yaw ?? 0;
 let missionIdx = Math.min(MISSIONS.length, save?.mission ?? 0);
 let missionDist = save?.missionDist ?? 0;
+const economy = new Economy(save?.economy || {});
+const quests = new QuestLog(save?.quests || {});
+const unlocked = Array.isArray(save?.achievements) ? [...save.achievements] : [];
+const weather = new Weather(WORLD_SEED);
+weather.load(save?.weather);
+let islandsVisited = save?.islandsVisited || 0;
+let shardsEver = save?.shardsEver || 0;
+let crashCount = economy.stats.crashes || 0;
+let driveCount = save?.drives || 0;
+const npcs = new NpcSystem(scene, (x, z) => heightAt(x, z));
 if (save?.owned && VEHICLE_TYPES[save.owned.type]) {
   setOwned(save.owned.type, save.owned.color, save.owned.damage || 0,
     { x: save.owned.x, z: save.owned.z, theta: save.owned.theta });
@@ -183,6 +199,14 @@ function doSave() {
     mission: missionIdx,
     missionDist,
     owned: owned ? { type: owned.type, color: owned.colour, damage: owned.damage, x: owned.x, z: owned.z, theta: owned.theta } : null,
+    economy: { money: economy.money, xp: economy.xp, inventory: economy.inventory, stats: economy.stats },
+    quests: quests.toJSON(),
+    achievements: unlocked,
+    weather: weather.state(),
+    look,
+    islandsVisited,
+    shardsEver,
+    drives: driveCount,
   });
 }
 
@@ -230,14 +254,19 @@ function nearest() {
   }
   const g = city.garage;
   const dg = Math.hypot(g.fx - p.x, g.fz - p.z);
-  if (dg < 3 && dg < bd) best = { kind: 'garage' };
+  if (dg < 3 && dg < bd) { best = { kind: 'garage' }; bd = dg; }
+  const n = npcs.near(p.x, p.z, 3);
+  if (n && Math.hypot(n.x - p.x, n.z - p.z) < bd) { best = { kind: 'npc', n }; bd = Math.hypot(n.x - p.x, n.z - p.z); }
+  const s = city.shop;
+  const ds = Math.hypot(s.x - p.x, s.z - p.z);
+  if (ds < 3 && ds < bd) best = { kind: 'shop' };
   return best;
 }
 
 function setInteract(it) {
   const b = $('btnInteract');
   b.classList.toggle('hidden', !it);
-  if (it) b.textContent = it.kind === 'garage' ? 'GARAGE' : 'ENTER';
+  if (it) b.textContent = it.kind === 'garage' ? 'GARAGE' : it.kind === 'npc' ? 'TALK' : it.kind === 'shop' ? 'SHOP' : 'ENTER';
 }
 
 function beginEnter(v) {
@@ -336,6 +365,167 @@ $('gCall').addEventListener('click', () => {
 });
 $('gClose').addEventListener('click', closeGarage);
 
+// ---------- NPCs, quests, shop, achievements ----------
+let talkIdx = 0;
+function talkTo(n) {
+  const def = n.def;
+  const q = def.quest;
+  let line = NPC_LINE(def, talkIdx++);
+  if (q && quests.offer(def.id) && !quests.active) {
+    quests.start(def.id);
+    line = q.text;
+    toast(`New quest: ${q.title}`);
+  } else if (q && quests.active?.id === q.id) {
+    const step = quests.currentStep(q.id);
+    if (step?.kind === 'give' && step.npc === def.id) {
+      // The quest item must be carried to be handed over: buy it at the shop first.
+      const need = q.steps.find((x) => x.kind === 'buy')?.item;
+      if (!need || !economy.inventory[need]) {
+        line = `You need a ${ITEMS[need]?.name || 'part'} first. Check the shop.`;
+        toast(line);
+        doSave();
+        return;
+      }
+      economy.use(need, {});
+      const r = quests.advance('give', def.id);
+      if (r?.finished) {
+        economy.reward(r.reward.money);
+        const lv = economy.award(r.reward.xp, q.title);
+        toast(`Quest done: ${q.title} · +$${r.reward.money} · +${r.reward.xp} XP${lv.levelUp ? ` · Level ${lv.levelUp}` : ''}`);
+        line = "Thanks, that's exactly what I needed.";
+        economy.stats.sideDone = (economy.stats.sideDone || 0) + 1;
+      }
+    } else {
+      line = `${step ? 'Still waiting on that. ' : ''}${q.text}`;
+    }
+  }
+  toast(`${def.name}: ${line}`);
+  doSave();
+}
+
+function checkUnlocks() {
+  const stats = {
+    distanceM: economy.stats.distanceM,
+    islandsVisited,
+    shardsFound: collected.size,
+    shardTotal: shards.length,
+    drives: driveCount,
+    crashes: economy.stats.crashes,
+    purchases: economy.stats.purchases,
+    missionsDone: missionIdx >= MISSIONS.length ? MISSIONS.length : missionIdx,
+    sideDone: economy.stats.sideDone || 0,
+    level: economy.level(),
+  };
+  const fresh = checkAchievements(unlocked, stats);
+  for (const a of fresh) toast(`Achievement: ${a.name}`);
+}
+
+function openShop() {
+  state = 'shop';
+  $('shop').classList.remove('hidden');
+  renderShop();
+}
+
+function closeShop() {
+  state = 'play';
+  $('shop').classList.add('hidden');
+  doSave();
+}
+
+function renderShop() {
+  $('shopMoney').textContent = `Money $${economy.money} · Level ${economy.level()}`;
+  const list = $('shopList');
+  list.innerHTML = '';
+  for (const [key, shop] of Object.entries(SHOPS)) {
+    const h = document.createElement('h3');
+    h.textContent = shop.name;
+    list.appendChild(h);
+    for (const it of shop.items) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const label = document.createElement('span');
+      label.textContent = `${it.name} · $${it.price} · owned ${economy.inventory[it.id] || 0}`;
+      const buy = document.createElement('button');
+      buy.className = 'btn';
+      buy.textContent = 'Buy';
+      buy.addEventListener('click', () => {
+        const r = economy.buy(it.id);
+        if (!r.ok) { toast(r.reason); return; }
+        const adv = quests.advance('buy', it.id);
+        if (adv?.progressed) toast('Quest updated: take it back to the person who asked');
+        renderShop();
+        doSave();
+      });
+      const use = document.createElement('button');
+      use.className = 'btn';
+      use.textContent = 'Use';
+      use.addEventListener('click', () => {
+        if (it.heal) { toast('Health is not in the game yet, so food has no effect. Keep it for later.'); return; }
+        const u = economy.use(it.id, {});
+        if (!u.ok) { toast(u.reason); return; }
+        if (u.repair && owned) { owned.damage = Math.max(0, owned.damage - u.repair); owned.refreshPaint(); }
+        if (u.fuel) toast('Fuel added');
+        renderShop();
+        doSave();
+      });
+      row.append(label, buy, use);
+      list.appendChild(row);
+    }
+  }
+  const back = document.createElement('button');
+  back.className = 'btn';
+  back.textContent = 'Close';
+  back.addEventListener('click', closeShop);
+  list.appendChild(back);
+}
+
+// ---------- Appearance ----------
+function openLook() {
+  state = 'look';
+  $('look').classList.remove('hidden');
+  renderLook();
+}
+
+function closeLook() {
+  state = 'play';
+  $('look').classList.add('hidden');
+  doSave();
+}
+
+function renderLook() {
+  const list = $('lookList');
+  list.innerHTML = '';
+  for (const key of Object.keys(OPTIONS)) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const label = document.createElement('span');
+    label.textContent = `${key}: ${look[key]}`;
+    const prev = document.createElement('button');
+    prev.className = 'btn';
+    prev.textContent = '◀';
+    prev.addEventListener('click', () => { look = cycle(look, key, -1); applyLook(); renderLook(); });
+    const next = document.createElement('button');
+    next.className = 'btn';
+    next.textContent = '▶';
+    next.addEventListener('click', () => { look = cycle(look, key, 1); applyLook(); renderLook(); });
+    row.append(label, prev, next);
+    list.appendChild(row);
+  }
+}
+
+// Rebuilds the player model with the saved look.
+function applyLook() {
+  const old = player.root;
+  scene.remove(old);
+  const model = createCharacter({ ...look, shoes: '#1d1c1b' });
+  player.root = model.root;
+  player.anim = new CharacterAnimator(model.rig);
+  scene.add(model.root);
+  model.root.position.copy(old.position);
+  model.root.rotation.y = old.rotation.y;
+  player.setVisible(mode !== 'drive' && !tpc.first);
+}
+
 // ---------- Shards and HUD ----------
 function checkShards(f) {
   for (const s of shards) {
@@ -350,6 +540,8 @@ function checkShards(f) {
 }
 
 function updateHud() {
+  $('money').textContent = `$${economy.money} · Lv ${economy.level()}`;
+  $('weather').textContent = weather.label().replace(/^./, (c) => c.toUpperCase());
   $('shards').textContent = `Shards ${collected.size}/${shards.length}`;
   $('clock').textContent = fmtClock(hour);
 }
@@ -414,6 +606,13 @@ $('btnContinue').addEventListener('click', () => startGame(false));
 $('btnNew').addEventListener('click', () => startGame(true));
 $('mResume').addEventListener('click', closeMenu);
 $('mView').addEventListener('click', toggleView);
+$('mLook').addEventListener('click', () => { closeMenu(); openLook(); });
+$('lookClose').addEventListener('click', closeLook);
+$('mAch').addEventListener('click', () => {
+  const names = ACHIEVEMENTS.map((a) => `${unlocked.includes(a.id) ? '✔' : '○'} ${a.name}: ${a.text}`);
+  toast(`${unlocked.length}/${ACHIEVEMENTS.length} unlocked`);
+  $('mSaveNote').textContent = names.join(' · ');
+});
 $('ftForest').addEventListener('click', () => travel(0, 0));
 $('ftCity').addEventListener('click', () => travel(city.plaza.x + 3, city.plaza.z + 3));
 $('ftIslands').addEventListener('click', () => {
@@ -483,6 +682,8 @@ function step(dt) {
     if (input.consumeInteract()) {
       if (it?.kind === 'vehicle') beginEnter(it.v);
       else if (it?.kind === 'garage') openGarage();
+      else if (it?.kind === 'npc') talkTo(it.n);
+      else if (it?.kind === 'shop') openShop();
     }
   } else {
     setInteract(null);
@@ -518,7 +719,7 @@ function step(dt) {
         const ctrl = { steer: input.move.x, gas: input.gasHeld(), brake: input.brakeHeld() };
         const others = vehicles.filter((v) => v !== car);
         const crash = car.update(dt, ctrl, statics, others);
-        if (crash > 0) ambience.thud(Math.min(1, crash / 14));
+        if (crash > 0) { ambience.thud(Math.min(1, crash / 14)); crashCount += 1; economy.stats.crashes = crashCount; }
         ambience.engineSet(Math.abs(car.v) / car.spec.maxSpeed, ctrl.gas);
         const m = MISSIONS[missionIdx];
         if (m?.id === 'plaza' && Math.hypot(car.x - city.plaza.x, car.z - city.plaza.z) < 12) {
@@ -530,7 +731,13 @@ function step(dt) {
   }
 
   hour = (hour + (dt * 24) / DAY_SECONDS) % 24;
-  checkShards(focusXYZ());
+  npcs.update(dt, hour);
+  weather.update(dt);
+  const f0 = focusXYZ();
+  checkShards(f0);
+  economy.stats.distanceM += Math.hypot(player.vel.x, player.vel.y) * dt;
+  if (player.root.position.y > plat.discs[0].top + 3 || plat.nameAt(f0.x, f0.z, f0.y)) islandsVisited = Math.max(islandsVisited, 1);
+  checkUnlocks();
   autosaveT -= dt;
   if (autosaveT <= 0) { autosaveT = 10; doSave(); }
 }
@@ -546,9 +753,15 @@ function frame(now) {
   const t = now / 1000;
   input.update();
 
-  if (state === 'play') {
-    const look = input.consumeLook(dt);
-    tpc.look(look.dx, look.dy, settings.sensitivity);
+  if (state === 'shop') {
+    input.consumeLook(dt); input.consumeJump(); input.consumeView(); input.consumeInteract();
+    if (input.consumeMenu()) closeShop();
+  } else if (state === 'look') {
+    input.consumeLook(dt); input.consumeJump(); input.consumeView(); input.consumeInteract();
+    if (input.consumeMenu()) closeLook();
+  } else if (state === 'play') {
+    const drag = input.consumeLook(dt);
+    tpc.look(drag.dx, drag.dy, settings.sensitivity);
     if (input.consumeView()) toggleView();
     if (input.consumeMenu()) openMenu();
     if (state === 'play') step(dt);
@@ -632,4 +845,10 @@ window.__wd = {
   get owned() { return owned; },
   get missionIdx() { return missionIdx; },
   get missionDist() { return missionDist; },
+  get money() { return economy.money; },
+  get inventory() { return economy.inventory; },
+  get questActive() { return quests.active; },
+  get questDone() { return quests.done; },
+  get shopDoor() { return city.shop; },
+  get weatherNow() { return weather.label(); },
 };

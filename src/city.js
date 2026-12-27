@@ -241,6 +241,13 @@ export function buildCity(scene, q, seed, concreteSurf = null) {
   colliders.push({ box: true, x: gx, z: gz, hx: 8, hz: 6 });
   const garage = { x: gx, z: gz, fx: gx, fz: gz + 9 };
 
+  // ---- Shop: a small brick building on block (3,1), with a door point for the SHOP action. ----
+  const sx = cx - 35, sz = cz; // block (1,2): clear of roads, garage, NPC homes and the plaza (checked)
+  B.garage.push(boxAt(14, 6, 10, sx, ground + 3, sz));
+  B.signs.push(paint(boxAt(9, 1.3, 0.2, sx, ground + 6.4, sz + 5.1), 0xff7a2f));
+  colliders.push({ box: true, x: sx, z: sz, hx: 7, hz: 5 });
+  const shop = { x: sx, z: sz + 7 };
+
   // ---- Parked cars along both kerbs, mid-block so they clear the junctions ----
   const parking = [];
   ROADS_X.forEach((X) => {
@@ -450,6 +457,7 @@ export function buildCity(scene, q, seed, concreteSurf = null) {
     shardSpots,
     plaza: { x: cx, z: cz, groundY: ground },
     garage,
+    shop,
     parking,
     update,
     zoneName,
